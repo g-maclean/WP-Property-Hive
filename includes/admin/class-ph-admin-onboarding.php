@@ -1903,4 +1903,4 @@ class PH_Admin_Onboarding {
 
 endif;
 
-return new PH_Admin_Onboarding();
+return PropertyHive::register_instance( new PH_Admin_Onboarding() );
