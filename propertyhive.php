@@ -771,13 +771,21 @@ function PH() {
  *
  * Useful for unhooking or re-prioritising methods that were hooked using $this, e.g.
  *
- *     remove_action( 'propertyhive_property_meta_list_end', array( ph_get_instance( 'PH_Additional_Fields' ), 'display_custom_fields_on_website' ) );
+ *     add_action( 'init', function() {
+ *         remove_action( 'propertyhive_property_meta_list_end', array( ph_get_instance( 'PH_Additional_Fields' ), 'display_custom_fields_on_website' ) );
+ *     } );
+ *
+ * Instances are registered as Property Hive loads its classes, so call this on 'plugins_loaded'
+ * or later. Some classes are only loaded in certain contexts (e.g. admin, AJAX, REST) and
+ * PH_Countries is created on 'init', so null will be returned when they haven't been created.
  *
  * @param  string $class_name The class name, e.g. 'PH_Additional_Fields'. Case-insensitive.
  * @return object|null The instance, or null if the class hasn't been instantiated/registered.
  */
-function ph_get_instance( $class_name ) {
-    return PropertyHive::get_registered_instance( $class_name );
+if ( ! function_exists( 'ph_get_instance' ) ) {
+    function ph_get_instance( $class_name ) {
+        return PropertyHive::get_registered_instance( $class_name );
+    }
 }
 
 // Global for backwards compatibility.
