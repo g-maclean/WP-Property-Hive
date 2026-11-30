@@ -3,7 +3,7 @@ jQuery(window).on('load', function()
 	// Load news
 	var data = {
 		action: 'propertyhive_get_news',
-		security: 'get-news'
+		security: propertyhive_admin.ajax_nonces.get_news
 	};
 
 	jQuery.post(propertyhive_dashboard.ajax_url, data, function(response)
@@ -27,7 +27,7 @@ jQuery(window).on('load', function()
 	{
 		var data = {
 			action: 'propertyhive_get_viewings_awaiting_applicant_feedback',
-			security: 'get-viewings-awaiting-applicant-feedback'
+			security: propertyhive_admin.ajax_nonces.get_viewings_awaiting_applicant_feedback
 		};
 
 		jQuery.post(propertyhive_dashboard.ajax_url, data, function(response)
@@ -41,7 +41,13 @@ jQuery(window).on('load', function()
 			jQuery('#ph_dashboard_viewings_awaiting_applicant_feedback').html('<ul></ul>')
 			for ( var i in response )
 			{
-				jQuery('#ph_dashboard_viewings_awaiting_applicant_feedback ul').append('<li><a class="rsswidget" style="font-weight:400" href="' + response[i].edit_link + '">' + response[i].applicant_name + '</a> viewed <a class="rsswidget" style="font-weight:400" href="' + response[i].edit_link + '">' + response[i].property_address + '</a><br><small style="opacity:0.85">' + response[i].start_date_time_formatted_Hi_jSFY + '</small></li>');
+				var viewing = response[i];
+				var item = jQuery('<li></li>');
+				item.append(jQuery('<a class="rsswidget" style="font-weight:400"></a>').attr('href', viewing.edit_link).text(viewing.applicant_name));
+				item.append(document.createTextNode(' viewed '));
+				item.append(jQuery('<a class="rsswidget" style="font-weight:400"></a>').attr('href', viewing.edit_link).text(viewing.property_address));
+				item.append('<br>').append(jQuery('<small style="opacity:0.85"></small>').text(viewing.start_date_time_formatted_Hi_jSFY));
+				jQuery('#ph_dashboard_viewings_awaiting_applicant_feedback ul').append(item);
 			}
 			
 		}, 'json');
@@ -52,7 +58,7 @@ jQuery(window).on('load', function()
 	{
 		var data = {
 			action: 'propertyhive_get_my_upcoming_appointments',
-			security: 'get-my-upcoming-appointments'
+			security: propertyhive_admin.ajax_nonces.get_my_upcoming_appointments
 		};
 
 		jQuery.post(propertyhive_dashboard.ajax_url, data, function(response)
@@ -77,7 +83,7 @@ jQuery(window).on('load', function()
 	{
 		var data = {
 			action: 'propertyhive_get_upcoming_overdue_key_dates',
-			security: 'get_upcoming_overdue_key_dates'
+			security: propertyhive_admin.ajax_nonces.get_upcoming_overdue_key_dates
 		};
 
 		jQuery.post(propertyhive_dashboard.ajax_url, data, function(response)

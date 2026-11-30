@@ -40,6 +40,7 @@ class PH_AJAX {
 			'make_property_enquiry' => true,
             'create_contact_from_enquiry' => false,
             'merge_contact_records' => false,
+			'generate_applicant_list_batch' => false,
 
             // Dashboard components
             'get_news' => false,
@@ -171,21 +172,30 @@ class PH_AJAX {
 		}
 	}
 
-    /**
-     * Require CRM access before dispatching an administrative AJAX action.
-     * Individual callbacks still enforce their nonces and record permissions.
-     */
+    /** Require CRM access and enforce the registered nonce before dispatch. */
     public function authorize_admin_ajax()
     {
         if ( ! current_user_can( 'manage_propertyhive' ) ) {
             wp_send_json_error( esc_html__( 'Insufficient permissions', 'propertyhive' ), 403 );
+        }
+
+        // Bind verification to the hook being dispatched, never a client-supplied nonce action.
+        $event = substr( current_filter(), strlen( 'wp_ajax_propertyhive_' ) );
+        $nonce_actions = propertyhive_get_admin_ajax_nonce_actions();
+        if ( isset( $nonce_actions[$event] ) ) {
+            // Reject malformed tokens before WordPress attempts to verify them.
+            // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- The nonce is validated immediately below; REQUEST supports the viewing lightbox's GET request as well as POST callers.
+            if ( ! isset( $_REQUEST['security'] ) || ! is_string( $_REQUEST['security'] ) ) {
+                wp_send_json_error( esc_html__( 'Invalid security token. Please reload the page and try again.', 'propertyhive' ), 403 );
+            }
+            check_ajax_referer( $nonce_actions[$event], 'security' );
         }
     }
 
     /** Validate a CRM action's target before rendering or changing a record. */
     private function get_authorized_record_id( $field, $post_type )
     {
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Shared record guard: mutating callers verify their own action nonce; read-only callers are CRM-only through authorize_admin_ajax. This helper performs no writes.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Shared record guard: mutating callers verify their own action nonce; read-only callers are capability- and nonce-checked through authorize_admin_ajax. This helper performs no writes.
         $post_id = isset( $_POST[$field] ) && is_scalar( $_POST[$field] ) ? absint( $_POST[$field] ) : 0;
         if ( !is_array($post_type) ) { $post_type = array($post_type); }
         if ( 
@@ -2427,38 +2437,24 @@ class PH_AJAX {
         // Validate
         $errors = array();
         $form_controls = array();
+        // Public guest input: this snapshot is validated before delivery or persistence.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry endpoint; field allowlist, property visibility and CAPTCHA checks enforce its public input contract.
+        $request = $_POST;
 
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-        if ( ! isset( $_POST['property_id'] ) || ! is_string( $_POST['property_id'] ) || empty( $_POST['property_id'] ) )
+        if ( ! isset( $request['property_id'] ) || ! is_string( $request['property_id'] ) || strlen( $request['property_id'] ) > 2048 || ! preg_match( '/\A[1-9][0-9]*(?:\|[1-9][0-9]*)*\z/', $request['property_id'] ) )
         {
             $errors[] = __( 'Property ID is a required field and must be supplied when making an enquiry', 'propertyhive' );
         }
         else
         {
-            //$post = get_post((int)$_POST['property_id']);
-            
             $form_controls = ph_get_property_enquiry_form_fields();
 
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-            $form_controls = apply_filters( 'propertyhive_property_enquiry_form_fields', $form_controls, sanitize_text_field( wp_unslash( $_POST['property_id'] ) ) );
+            $form_controls = apply_filters( 'propertyhive_property_enquiry_form_fields', $form_controls, sanitize_text_field( wp_unslash( $request['property_id'] ) ) );
         }
         
+        $form_controls = is_array( $form_controls ) ? $form_controls : array();
         foreach ( $form_controls as $key => $control )
         {
-            if ( isset( $control ) && isset( $control['required'] ) && $control['required'] === TRUE )
-            {
-                // This field is mandatory. Lets check we received it in the post
-                // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-                if ( ! isset( $_POST[$key] ) || ( isset( $_POST[$key] ) && empty( $_POST[$key] ) ) )
-                {
-                    $errors[] = __( 'Missing required field', 'propertyhive' ) . ': ' . $key;
-                }
-            }
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-            if ( isset( $control['type'] ) && $control['type'] == 'email' && isset( $_POST[$key] ) && ! empty( $_POST[$key] ) && ( ! is_string( $_POST[$key] ) || ! is_email( wp_unslash( $_POST[$key] ) ) ) )
-            {
-                $errors[] = __( 'Invalid email address provided', 'propertyhive' ) . ': ' . $key;
-            }
             if ( in_array( $key, array('recaptcha', 'recaptcha-v3') ) )
             {
                 $errors = $this->check_recaptcha_form_response($errors, $key, $control);
@@ -2466,8 +2462,7 @@ class PH_AJAX {
             if ( $key == 'hCaptcha' )
             {
                 $secret = isset( $control['secret'] ) ? $control['secret'] : '';
-                // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-                $response = ( isset( $_POST['h-captcha-response'] ) && is_string( $_POST['h-captcha-response'] ) ) ? sanitize_text_field( wp_unslash( $_POST['h-captcha-response'] ) ) : '';
+                $response = ( isset( $request['h-captcha-response'] ) && is_string( $request['h-captcha-response'] ) ) ? sanitize_text_field( wp_unslash( $request['h-captcha-response'] ) ) : '';
 
                 $response = wp_remote_post(
                     'https://hcaptcha.com/siteverify',
@@ -2504,8 +2499,7 @@ class PH_AJAX {
             if ( $key == 'turnstile' )
             {
                 $secret = isset( $control['secret'] ) ? $control['secret'] : '';
-                // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-                $response = ( isset( $_POST['cf-turnstile-response'] ) && is_string( $_POST['cf-turnstile-response'] ) ) ? sanitize_text_field( wp_unslash( $_POST['cf-turnstile-response'] ) ) : '';
+                $response = ( isset( $request['cf-turnstile-response'] ) && is_string( $request['cf-turnstile-response'] ) ) ? sanitize_text_field( wp_unslash( $request['cf-turnstile-response'] ) ) : '';
 
                 $response = wp_remote_post(
                     'https://challenges.cloudflare.com/turnstile/v0/siteverify', // phpcs:ignore PluginCheck.CodeAnalysis.Offloading.OffloadedContent -- Server-side CAPTCHA token verification API.
@@ -2544,58 +2538,13 @@ class PH_AJAX {
             }
         }
 
-        if ( 
-            get_option( 'propertyhive_property_enquiry_form_disclaimer', '' ) != '' &&
-            ( 
-                // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-                !isset( $_POST['disclaimer'] ) || 
-                ( 
-                    // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-                    isset( $_POST['disclaimer'] ) && empty( $_POST['disclaimer'] ) 
-                ) 
-            )
-        )
-        {
-            $errors[] = __( 'Missing required field', 'propertyhive' ) . ': disclaimer';
-        }
-
-        // Check only expected fields are received
-        /*$allowed_keys = array_keys($form_controls);
-        $allowed_keys[] = 'action';
-        $allowed_keys[] = 'utm_source';
-        $allowed_keys[] = 'utm_medium';
-        $allowed_keys[] = 'utm_term';
-        $allowed_keys[] = 'utm_content';
-        $allowed_keys[] = 'utm_campaign';
-        $allowed_keys[] = 'gclid';
-        $allowed_keys[] = 'fbclid';
-        $allowed_keys[] = 'property_id';
-        $allowed_keys[] = 'disclaimer';
-        $allowed_keys[] = 'g-recaptcha-response';
-        $allowed_keys[] = 'h-captcha-response';
-        $allowed_keys[] = 'cf-turnstile-response';
-
-        $allowed_keys = apply_filters(
-            'propertyhive_property_enquiry_allowed_keys',
-            $allowed_keys
-        );
-
-        foreach ( $_POST as $key => $value )
-        {
-            if ( !in_array($key, $allowed_keys) )
-            {
-                // Unexpected field
-                $errors[] = sprintf(
-                    esc_html__( 'Unexpected field %s received', 'propertyhive' ),
-                    esc_html( $key )
-                );
-                break;
-            }
-        }*/
+        $validated = ph_validate_property_enquiry_data( $request, $form_controls );
+        $enquiry_data = $validated['data']; // Sanitised, unslashed values; unknown/internal keys are absent.
+        $errors = array_merge( $errors, $validated['errors'] );
 
         // Passed validation
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-        $property_ids = isset( $_POST['property_id'] ) && is_string( $_POST['property_id'] ) ? array_values( array_filter( array_map( 'absint', explode( '|', sanitize_text_field( wp_unslash( $_POST['property_id'] ) ) ) ) ) ) : array();
+        $property_ids = isset( $enquiry_data['property_id'] ) && preg_match( '/\A[1-9][0-9]*(?:\|[1-9][0-9]*)*\z/', $enquiry_data['property_id'] )
+            ? array_map( 'absint', explode( '|', $enquiry_data['property_id'] ) ) : array();
         if ( empty( $property_ids ) ) {
             $errors[] = __( 'Invalid property supplied', 'propertyhive' );
         }
@@ -2609,6 +2558,11 @@ class PH_AJAX {
                 $errors[] = __( 'Invalid property supplied', 'propertyhive' );
                 break;
             }
+        }
+
+        if ( ! empty( $property_ids ) ) {
+            $property_ids = array_values( array_unique( $property_ids ) );
+            $enquiry_data['property_id'] = implode( '|', $property_ids );
         }
 
         if ( !empty($errors) )
@@ -2701,7 +2655,6 @@ class PH_AJAX {
             }
 
             unset($form_controls['action']);
-            unset($_POST['action']);
             unset($form_controls['property_id']); // Unset so the field doesn't get shown in the enquiry details
             
             $form_controls = apply_filters( 'propertyhive_property_enquiry_body_form_fields', $form_controls );
@@ -2712,8 +2665,9 @@ class PH_AJAX {
 
                 $label = ( isset($control['label']) ) ? $control['label'] : $key;
                 $label = ( isset($control['email_label']) ) ? $control['email_label'] : $label;
-                // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-                $value = ( isset($_POST[$key]) && is_string($_POST[$key]) ) ? sanitize_textarea_field( wp_unslash( $_POST[$key] ) ) : '';
+                // Email-only filters cannot authorise additional submitted fields.
+                if ( ! array_key_exists( $key, $enquiry_data ) ) { continue; }
+                $value = is_array( $enquiry_data[$key] ) ? implode( ', ', $enquiry_data[$key] ) : $enquiry_data[$key];
 
                 $message .= wp_strip_all_tags($label) . ": " . wp_strip_all_tags($value) . "\n";
             }
@@ -2741,16 +2695,11 @@ class PH_AJAX {
             if ( $from_email_address == '' )
             {
                 // Should never get here
-                // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-                $from_email_address = ( isset( $_POST['email_address'] ) && is_string( $_POST['email_address'] ) ) ? sanitize_email( wp_unslash( $_POST['email_address'] ) ) : '';
+                $from_email_address = isset( $enquiry_data['email_address'] ) ? $enquiry_data['email_address'] : '';
             }
 
             $headers = array();
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-            $name = isset( $_POST['name'] )
-                // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-                ? sanitize_text_field( wp_unslash( $_POST['name'] ) )
-                : '';
+            $name = isset( $enquiry_data['name'] ) ? $enquiry_data['name'] : '';
 
             $name = str_replace( array( "\r", "\n" ), '', $name );
 
@@ -2765,11 +2714,9 @@ class PH_AJAX {
                 $headers[] = sprintf( 'From: <%s>', $from_email_address );
             }
 
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-            if ( isset($_POST['email_address']) ) 
+            if ( isset($enquiry_data['email_address']) ) 
             {
-                // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-                $reply_to = sanitize_email(wp_unslash($_POST['email_address']));
+                $reply_to = $enquiry_data['email_address'];
 
                 if ( is_email($reply_to) ) 
                 {
@@ -2782,11 +2729,11 @@ class PH_AJAX {
             $headers = apply_filters( 'propertyhive_property_enquiry_headers', $headers, $property_ids );
             $message = apply_filters( 'propertyhive_property_enquiry_body', $message, $property_ids );
             
-            do_action( 'propertyhive_before_property_enquiry_sent' );
+            do_action( 'propertyhive_before_property_enquiry_sent', $enquiry_data );
 
             $sent = wp_mail( $to, $subject, $message, $headers );
 
-            do_action( 'propertyhive_after_property_enquiry_sent' );
+            do_action( 'propertyhive_after_property_enquiry_sent', $enquiry_data );
             
             if ( ! $sent )
             {
@@ -2811,11 +2758,9 @@ class PH_AJAX {
                     {
                         $title = __( 'Multiple Property Enquiry', 'propertyhive' );
                     }
-                    // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-                    if ( isset($_POST['name']) && ! empty($_POST['name']) )
+                    if ( isset($enquiry_data['name']) && ! empty($enquiry_data['name']) )
                     {
-                        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-                        $title .= ' ' . __( 'from', 'propertyhive' ) . ' ' . ph_clean(wp_unslash($_POST['name']));
+                        $title .= ' ' . __( 'from', 'propertyhive' ) . ' ' . $enquiry_data['name'];
                     }
                     
                     $enquiry_post = array(
@@ -2828,47 +2773,42 @@ class PH_AJAX {
                     );
                     
                     // Insert the post into the database
-                    $enquiry_post_id = wp_insert_post( $enquiry_post );
+                    $enquiry_post_id = wp_insert_post( wp_slash( $enquiry_post ), true );
                     
+                    if ( is_wp_error( $enquiry_post_id ) || ! $enquiry_post_id ) {
+                        $this->json_headers();
+                        echo wp_json_encode( array( 'success' => false, 'reason' => 'storage', 'errors' => array( __( 'Unable to store enquiry.', 'propertyhive' ) ) ) );
+                        die();
+                    }
+
                     add_post_meta( $enquiry_post_id, '_status', 'open' );
                     add_post_meta( $enquiry_post_id, '_source', 'website' );
                     add_post_meta( $enquiry_post_id, '_negotiator_id', '' );
                     add_post_meta( $enquiry_post_id, '_office_id', $office_id );
                     
-                    // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-                    foreach ($_POST as $key => $value)
-                    {
-                        $meta_key = is_string( $key ) ? $key : '';
-
-                        // Only store non-empty keys containing characters safe for use as post meta.
-                        if ( $meta_key === '' || ! preg_match( '/\A[A-Za-z0-9_-]+\z/', $meta_key ) )
-                        {
-                            continue;
-                        }
-
-                        if ( $meta_key == 'property_id' )
-                        {
-                            foreach ( $property_ids as $property_id )
-                            {
-                                add_post_meta( $enquiry_post_id, $meta_key, (int)$property_id );
+                    // Never use submitted field names as authority to write CRM metadata.
+                    foreach ( $enquiry_data as $meta_key => $value ) {
+                        if ( 'property_id' === $meta_key ) {
+                            foreach ( $property_ids as $property_id ) {
+                                add_post_meta( $enquiry_post_id, 'property_id', $property_id );
                             }
-                        }
-                        else
-                        {
-                            add_post_meta( $enquiry_post_id, $meta_key, sanitize_textarea_field(wp_unslash($value)) );
+                        } else {
+                            // Existing enquiry readers expect text. Keep multiselect metadata readable.
+                            $meta_value = is_array( $value ) ? implode( ', ', $value ) : $value;
+                            // Metadata APIs unslash their input.
+                            add_post_meta( $enquiry_post_id, $meta_key, wp_slash( $meta_value ), true );
                         }
                     }
                 }
 
-                // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-                do_action('propertyhive_property_enquiry_sent', $_POST, $to, $enquiry_post_id);
+                // Preserve the historical WordPress-slashed hook argument, but expose only validated fields.
+                do_action('propertyhive_property_enquiry_sent', wp_slash( $enquiry_data ), $to, $enquiry_post_id);
 
                 // Send auto-responder
                 if ( get_option( 'propertyhive_enquiry_auto_responder', '' ) == 'yes' )
                 {
                     // Auto-responder enabled
-                    // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public enquiry submission accepts guest data without using account authority; published-property validation and configured CAPTCHA checks precede delivery/storage. Existing third-party forms share this public contract.
-                    PH()->email->send_enquiry_auto_responder( $_POST );
+                    PH()->email->send_enquiry_auto_responder( wp_slash( $enquiry_data ) );
                 }
             }
         }
@@ -3268,6 +3208,38 @@ class PH_AJAX {
         echo json_encode( array('success' => true) );
         die();
     }
+	
+	
+	public function generate_applicant_list_batch()
+	{
+		check_ajax_referer(
+			'ph_applicant_export',
+			'ph_applicant_export_nonce'
+		);
+
+		if ( ! current_user_can( 'manage_propertyhive' ) )
+		{
+			wp_send_json_error(
+				array(
+					'message' => __(
+						'Insufficient permissions',
+						'propertyhive'
+					),
+				),
+				403
+			);
+		}
+
+		include_once(
+			PH()->plugin_path() .
+			'/includes/admin/class-ph-admin-applicant-list.php'
+		);
+
+		$ph_admin_applicant_list = new PH_Admin_Applicant_List();
+
+		$ph_admin_applicant_list->ajax_generate_results_batch();
+	}
+
 
     // Dashboard related functions
     public function get_news()
@@ -5281,7 +5253,7 @@ class PH_AJAX {
     {
         global $post;
         
-        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- get_viewing_lightbox is an admin-only event (event map false), so authorize_admin_ajax enforces manage_propertyhive before this callback. The callback loads a viewing and includes a lightbox template; it performs no write. A local nonce is a defense-in-depth recommendation for this read-only GET, not an independent mutation vulnerability.
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- get_viewing_lightbox is an admin-only event (event map false), so authorize_admin_ajax enforces manage_propertyhive before this callback. The callback loads a viewing and includes a lightbox template; it performs no write. authorize_admin_ajax also verifies the registered action nonce before this read-only GET runs.
         $post_id = isset( $_GET['post_id'] ) && is_scalar( $_GET['post_id'] ) ? absint( $_GET['post_id'] ) : 0;
         if ( $post_id < 1 || 'viewing' !== get_post_type( $post_id ) || ! current_user_can( 'manage_propertyhive' ) || ! current_user_can( 'edit_post', $post_id ) ) {
             wp_send_json_error( __( 'Invalid record or insufficient permissions.', 'propertyhive' ), 403 );
@@ -7095,10 +7067,10 @@ class PH_AJAX {
         $post_id = $this->get_authorized_record_id( 'post_id', 'property' );
 
         $selected_status = '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
         if ( isset( $_POST['selected_status'] ) && is_string( $_POST['selected_status'] ) )
         {
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
             $selected_status = ph_clean( wp_unslash( $_POST['selected_status'] ) );
         }
 
@@ -7115,10 +7087,10 @@ class PH_AJAX {
         $post_id = $this->get_authorized_record_id( 'post_id', 'contact' );
 
         $selected_status = '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
         if ( isset( $_POST['selected_status'] ) && is_string( $_POST['selected_status'] ) )
         {
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
             $selected_status = ph_clean( wp_unslash( $_POST['selected_status'] ) );
         }
 
@@ -7726,10 +7698,10 @@ class PH_AJAX {
         $post_id = $this->get_authorized_record_id( 'post_id', 'property' );
 
         $selected_status = '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
         if ( isset( $_POST['selected_status'] ) && is_string( $_POST['selected_status'] ) )
         {
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
             $selected_status = ph_clean( wp_unslash( $_POST['selected_status'] ) );
         }
 
@@ -7746,10 +7718,10 @@ class PH_AJAX {
         $post_id = $this->get_authorized_record_id( 'post_id', 'contact' );
 
         $selected_status = '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
         if ( isset( $_POST['selected_status'] ) && is_string( $_POST['selected_status'] ) )
         {
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
             $selected_status = ph_clean( wp_unslash( $_POST['selected_status'] ) );
         }
 
@@ -7990,10 +7962,10 @@ class PH_AJAX {
         $post_id = $this->get_authorized_record_id( 'post_id', 'property' );
 
         $selected_status = '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
         if ( isset( $_POST['selected_status'] ) && is_string( $_POST['selected_status'] ) )
         {
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
             $selected_status = ph_clean( wp_unslash( $_POST['selected_status'] ) );
         }
 
@@ -8010,10 +7982,10 @@ class PH_AJAX {
         $post_id = $this->get_authorized_record_id( 'post_id', 'contact' );
 
         $selected_status = '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
         if ( isset( $_POST['selected_status'] ) && is_string( $_POST['selected_status'] ) )
         {
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
             $selected_status = ph_clean( wp_unslash( $_POST['selected_status'] ) );
         }
 
@@ -8030,10 +8002,10 @@ class PH_AJAX {
         $post_id = $this->get_authorized_record_id( 'post_id', 'property' );
 
         $selected_status = '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
         if ( isset( $_POST['selected_status'] ) && is_string( $_POST['selected_status'] ) )
         {
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
             $selected_status = ph_clean( wp_unslash( $_POST['selected_status'] ) );
         }
 
@@ -8050,10 +8022,10 @@ class PH_AJAX {
         $post_id = $this->get_authorized_record_id( 'post_id', 'contact' );
 
         $selected_status = '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
         if ( isset( $_POST['selected_status'] ) && is_string( $_POST['selected_status'] ) )
         {
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
             $selected_status = ph_clean( wp_unslash( $_POST['selected_status'] ) );
         }
 
@@ -8120,20 +8092,20 @@ class PH_AJAX {
 
     public function get_management_dates_grid()
     {
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
         $post_id = $this->get_authorized_record_id( 'post_id', array( 'property', 'tenancy' ) );
 
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- get_management_dates_grid and get_key_dates_quick_edit_row render management-date HTML; check_key_date_recurrence computes and echoes a next date. These callbacks are false events guarded by authorize_admin_ajax and contain no writes. The current add_key_date/save_key_date/delete_key_date mutations are separate methods with local nonce/capability checks.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- get_management_dates_grid and get_key_dates_quick_edit_row render management-date HTML; check_key_date_recurrence computes and echoes a next date. These callbacks are false events capability- and nonce-checked by authorize_admin_ajax and contain no writes. The current add_key_date/save_key_date/delete_key_date mutations are separate methods with local nonce/capability checks.
         if ( isset( $_POST['selected_type_id'] ) && is_scalar( $_POST['selected_type_id'] ) )
         {
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- get_management_dates_grid and get_key_dates_quick_edit_row render management-date HTML; check_key_date_recurrence computes and echoes a next date. These callbacks are false events guarded by authorize_admin_ajax and contain no writes. The current add_key_date/save_key_date/delete_key_date mutations are separate methods with local nonce/capability checks.
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- get_management_dates_grid and get_key_dates_quick_edit_row render management-date HTML; check_key_date_recurrence computes and echoes a next date. These callbacks are false events capability- and nonce-checked by authorize_admin_ajax and contain no writes. The current add_key_date/save_key_date/delete_key_date mutations are separate methods with local nonce/capability checks.
             $selected_type_id = (int)$_POST['selected_type_id'];
         }
 
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- get_management_dates_grid and get_key_dates_quick_edit_row render management-date HTML; check_key_date_recurrence computes and echoes a next date. These callbacks are false events guarded by authorize_admin_ajax and contain no writes. The current add_key_date/save_key_date/delete_key_date mutations are separate methods with local nonce/capability checks.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- get_management_dates_grid and get_key_dates_quick_edit_row render management-date HTML; check_key_date_recurrence computes and echoes a next date. These callbacks are false events capability- and nonce-checked by authorize_admin_ajax and contain no writes. The current add_key_date/save_key_date/delete_key_date mutations are separate methods with local nonce/capability checks.
         if ( isset( $_POST['selected_status'] ) && is_string( $_POST['selected_status'] ) )
         {
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- get_management_dates_grid and get_key_dates_quick_edit_row render management-date HTML; check_key_date_recurrence computes and echoes a next date. These callbacks are false events guarded by authorize_admin_ajax and contain no writes. The current add_key_date/save_key_date/delete_key_date mutations are separate methods with local nonce/capability checks.
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- get_management_dates_grid and get_key_dates_quick_edit_row render management-date HTML; check_key_date_recurrence computes and echoes a next date. These callbacks are false events capability- and nonce-checked by authorize_admin_ajax and contain no writes. The current add_key_date/save_key_date/delete_key_date mutations are separate methods with local nonce/capability checks.
             $selected_status = ph_clean( wp_unslash( $_POST['selected_status'] ) );
         }
 
@@ -8145,7 +8117,7 @@ class PH_AJAX {
 
     public function get_key_dates_quick_edit_row()
     {
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
         $post_id = $this->get_authorized_record_id( 'post_id', array( 'tenancy', 'property' ) );
 
         include( PH()->plugin_path() . '/includes/admin/views/html-key-dates-quick-edit.php' );
@@ -8156,7 +8128,7 @@ class PH_AJAX {
 
     public function check_key_date_recurrence()
     {
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
         $post_id = $this->get_authorized_record_id( 'post_id', 'key_date' );
 
         $next_key_date = '';
@@ -8313,10 +8285,10 @@ class PH_AJAX {
     {
         $post_id = $this->get_authorized_record_id( 'post_id', 'property' );
 
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
         if ( isset( $_POST['selected_status'] ) && is_string( $_POST['selected_status'] ) )
         {
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
             $selected_status = ph_clean( wp_unslash( $_POST['selected_status'] ) );
         }
 
@@ -8330,10 +8302,10 @@ class PH_AJAX {
     {
         $post_id = $this->get_authorized_record_id( 'post_id', 'contact' );
 
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
         if ( isset( $_POST['selected_status'] ) && is_string( $_POST['selected_status'] ) )
         {
-            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive before dispatch, and mutations have separate nonce-protected callbacks.
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Read-only CRM renderer/calculation; authorize_admin_ajax checks manage_propertyhive and the registered action nonce before dispatch.
             $selected_status = ph_clean( wp_unslash( $_POST['selected_status'] ) );
         }
 
@@ -8345,19 +8317,19 @@ class PH_AJAX {
 
     public function get_contact_solicitor()
     {
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Tenancy grids and get_contact_solicitor only read identifiers/meta and include/echo results. They are false events guarded by authorize_admin_ajax and contain no writes.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Tenancy grids and get_contact_solicitor only read identifiers/meta and include/echo results. They are false events capability- and nonce-checked by authorize_admin_ajax and contain no writes.
         $post_id = $this->get_authorized_record_id( 'post_id', array( 'contact', 'property' ) );
         switch( get_post_type( $post_id ) )
         {
             case 'contact':
             {
-                // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Tenancy grids and get_contact_solicitor only read identifiers/meta and include/echo results. They are false events guarded by authorize_admin_ajax and contain no writes.
+                // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Tenancy grids and get_contact_solicitor only read identifiers/meta and include/echo results. They are false events capability- and nonce-checked by authorize_admin_ajax and contain no writes.
                 $contact_post_ids = array( $post_id );
                 break;
             }
             case 'property':
             {
-                // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Tenancy grids and get_contact_solicitor only read identifiers/meta and include/echo results. They are false events guarded by authorize_admin_ajax and contain no writes.
+                // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Tenancy grids and get_contact_solicitor only read identifiers/meta and include/echo results. They are false events capability- and nonce-checked by authorize_admin_ajax and contain no writes.
                 $owner_contact_ids = get_post_meta($post_id, '_owner_contact_id', TRUE);
                 if ( !empty( $owner_contact_ids ) )
                 {
@@ -8440,78 +8412,20 @@ class PH_AJAX {
         }
 
         $pro = false;
-        $plans = (isset($feature['plans']) & is_array($feature['plans'])) ? $feature['plans'] : array();
-        if ( !in_array('free', $plans) )
+        $plans = (isset($feature['plans']) && is_array($feature['plans'])) ? $feature['plans'] : array();
+        if ( !in_array('free', $plans, true) )
         {
             $pro = true;
         }
 
-        // check it's not a pro feature if they don't have pro enabled
-        if ( $pro )
-        {
-            $valid_license_key = false;
-
-            // check it's not a plugin that was installed pre version 2
-            $pre_pro_add_ons = get_option( 'propertyhive_pre_pro_add_ons', array() );
-            if ( empty($pre_pro_add_ons) ) { $pre_pro_add_ons = array(); }
-            foreach ($pre_pro_add_ons as $pre_pro_add_on)
-            {
-                if ( $pre_pro_add_on['slug'] == $slug )
-                {
-                    // Yep. It was installed already and should be allowed to be activated
-                    $valid_license_key = true;
-                }
-            }
-
-            if ( $valid_license_key === false )
-            {
-                // check pro license key valid
-                if ( PH()->license->is_valid_pro_license_key(true) )
-                {
-                    $product_id_and_package = PH()->license->get_pro_license_product_id_and_package();
-
-                    if ( isset($product_id_and_package['success']) && $product_id_and_package['success'] === true )
-                    {
-                        if ( 
-                            isset($feature['plans']) && 
-                            isset($product_id_and_package['package']) &&
-                            in_array($product_id_and_package['package'], $feature['plans'])
-                        )
-                        {
-                            $valid_license_key = true;
-                        }
-                        else
-                        {
-                            $return = array(
-                                'errorMessage' => 'Trying to activate a feature that\'s not on your chosen plan'
-                            );
-                            wp_send_json_error($return);
-                        }
-                    }
-                    else
-                    {
-                        $return = array(
-                            'errorMessage' => 'License key valid but failed to get package'
-                        );
-                        wp_send_json_error($return);
-                    }
-                }
-                else
-                {
-                    $return = array(
-                        'errorMessage' => 'Trying to activate a PRO feature but no valid PRO license key entered'
-                    );
-                    wp_send_json_error($return);
-                }
-            }
-
-            if ( $valid_license_key === false )
-            {
-                $return = array(
-                    'errorMessage' => 'Trying to activate a PRO feature but no valid PRO license key entered'
-                );
-                wp_send_json_error($return);
-            }
+        // Refresh deliberate activation checks, then use the same filter as runtime.
+        $entitlement = PH()->license->get_add_on_entitlement( $slug, true );
+        if ( false === apply_filters( 'propertyhive_add_on_can_be_used', true, $slug ) ) {
+            wp_send_json_error( array(
+                'errorMessage' => $entitlement['can_use']
+                    ? __( 'This feature is restricted by another site integration.', 'propertyhive' )
+                    : $entitlement['message'],
+            ) );
         }
 
         if ( !is_dir(WP_PLUGIN_DIR . '/' . $slug) && strpos($feature['download_url'], 'wordpress.org') === false )
