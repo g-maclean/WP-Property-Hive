@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Property Hive Smart Location
  * Description: Fills a "smart suburb" field for each property using OpenStreetMap, with Claude AI as a fallback, compares it with the manually entered suburb, and can organise Location terms into a sensible hierarchy.
- * Version: 2.0
+ * Version: 2.0.1
  * Author: Property Hive
  * Requires at least: 5.6
  * Requires PHP: 7.2
@@ -19,7 +19,7 @@ require_once __DIR__ . '/includes/class-phsl-postcodes.php';
 
 final class PH_Smart_Location {
 
-	const VERSION       = '2.0';
+	const VERSION       = '2.0.1';
 	const DB_VERSION    = '9';
 	const OPTION        = 'phsl_settings';
 	const PAGE_SLUG     = 'ph-smart-location';
@@ -1320,13 +1320,8 @@ final class PH_Smart_Location {
 		$s     = self::settings();
 		$pid   = (int) $post->ID;
 		$saved = 'auto-draft' !== $post->post_status;
-		$smart = implode( ', ', self::meta_values( $pid, $s['smart_key'] ) );
-		$st    = self::get_state( $pid );
-		$src   = $smart ? self::current_source( (string) get_post_meta( $pid, self::META_STATUS, true ), $st, $smart ) : '';
 		?>
 		<div class="phsl-lookup" style="clear:both; margin:12px 0 4px; padding-top:12px; border-top:1px solid #dcdcde;">
-			<p style="margin:0 0 6px;"><strong>Smart suburb:</strong> <span class="phsl-lookup-value"><?php echo '' !== $smart ? esc_html( $smart ) : '<em>none</em>'; ?></span>
-				<?php if ( '' !== $src ) : ?><small class="phsl-lookup-src" style="color:#646970;">(<?php echo esc_html( self::source_label( $src, $st['pl'] ?? '' ) ); ?>)</small><?php endif; ?></p>
 			<button type="button" class="button phsl-lookup-btn" <?php disabled( ! $saved ); ?>
 				data-id="<?php echo esc_attr( $pid ); ?>" data-nonce="<?php echo esc_attr( wp_create_nonce( 'phsl_lookup_' . $pid ) ); ?>"
 				data-key="<?php echo esc_attr( $s['smart_key'] ); ?>">Smart Suburb lookup</button>
@@ -1346,9 +1341,7 @@ final class PH_Smart_Location {
 							return;
 						}
 						var d = res.data;
-						$box.find( '.phsl-lookup-value' ).text( d.suburb || 'none' );
-						$box.find( '.phsl-lookup-src' ).remove();
-						$out.empty().append( $( '<span>' ).text( d.summary + ' ' ) ).append( $( '<a>', { href: d.log_url, target: '_blank', text: 'View log' } ) );
+						$out.empty().append( $( '<strong>' ).text( d.suburb ? d.suburb + '. ' : '' ) ).append( $( '<span>' ).text( d.summary + ' ' ) ).append( $( '<a>', { href: d.log_url, target: '_blank', text: 'View log' } ) );
 						// Keep any field for the same meta key on this screen in step, so saving the
 						// property doesn't write the old value back.
 						var key = String( $btn.data( 'key' ) ), bare = key.replace( /^_/, '' );
