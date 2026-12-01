@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Property Hive Smart Location
  * Description: Fills a "smart suburb" field for each property using OpenStreetMap, with Claude AI as a fallback, compares it with the manually entered suburb, and can organise Location terms into a sensible hierarchy.
- * Version: 1.9
+ * Version: 2.0
  * Author: Property Hive
  * Requires at least: 5.6
  * Requires PHP: 7.2
@@ -19,7 +19,7 @@ require_once __DIR__ . '/includes/class-phsl-postcodes.php';
 
 final class PH_Smart_Location {
 
-	const VERSION       = '1.9';
+	const VERSION       = '2.0';
 	const DB_VERSION    = '9';
 	const OPTION        = 'phsl_settings';
 	const PAGE_SLUG     = 'ph-smart-location';
@@ -103,6 +103,10 @@ final class PH_Smart_Location {
 
 		add_action( 'wp_ajax_phsl_step', array( $this, 'ajax_step' ) );
 		add_action( 'wp_ajax_phsl_test', array( $this, 'ajax_test' ) );
+
+		// "Smart Suburb lookup" button at the end of the property's Address section.
+		add_action( 'propertyhive_property_address_fields', array( $this, 'render_lookup_button' ) );
+		add_action( 'wp_ajax_phsl_lookup_property', array( $this, 'ajax_lookup_property' ) );
 
 		$this->organiser = new PHSL_Organiser( $this );
 		$this->postcodes = new PHSL_Postcodes( $this );
@@ -751,7 +755,7 @@ final class PH_Smart_Location {
 	 * @param bool $dry_run Save and record nothing (test tool).
 	 * @return array Result (verbose; only ever logged, never stored on the property).
 	 */
-	public function process_property( $pid, $dry_run = false ) {
+	public function process_property( $pid, $dry_run = false, $force_assign = false ) {
 		$s        = self::settings();
 		$postcode = (string) get_post_meta( $pid, '_address_postcode', true );
 		$prev     = self::get_state( $pid );
@@ -870,7 +874,7 @@ final class PH_Smart_Location {
 			return $this->finish( $r, $dry_run );
 		}
 
-		$r['status'] = 'assign' === $s['mode'] ? 'assigned' : 'suggested';
+		$r['status'] = ( $force_assign || 'assign' === $s['mode'] ) ? 'assigned' : 'suggested';
 		if ( ! $dry_run && 'assigned' === $r['status'] ) {
 			$this->save_values( $pid, $r );
 		}
@@ -1305,6 +1309,112 @@ final class PH_Smart_Location {
 	/* =====================================================================
 	 * AJAX
 	 * =================================================================== */
+
+	/* ---------- Property edit screen: "Smart Suburb lookup" ---------- */
+
+	public function render_lookup_button() {
+		global $post;
+		if ( ! $post || 'property' !== $post->post_type || ! current_user_can( 'edit_post', $post->ID ) ) {
+			return;
+		}
+		$s     = self::settings();
+		$pid   = (int) $post->ID;
+		$saved = 'auto-draft' !== $post->post_status;
+		$smart = implode( ', ', self::meta_values( $pid, $s['smart_key'] ) );
+		$st    = self::get_state( $pid );
+		$src   = $smart ? self::current_source( (string) get_post_meta( $pid, self::META_STATUS, true ), $st, $smart ) : '';
+		?>
+		<div class="phsl-lookup" style="clear:both; margin:12px 0 4px; padding-top:12px; border-top:1px solid #dcdcde;">
+			<p style="margin:0 0 6px;"><strong>Smart suburb:</strong> <span class="phsl-lookup-value"><?php echo '' !== $smart ? esc_html( $smart ) : '<em>none</em>'; ?></span>
+				<?php if ( '' !== $src ) : ?><small class="phsl-lookup-src" style="color:#646970;">(<?php echo esc_html( self::source_label( $src, $st['pl'] ?? '' ) ); ?>)</small><?php endif; ?></p>
+			<button type="button" class="button phsl-lookup-btn" <?php disabled( ! $saved ); ?>
+				data-id="<?php echo esc_attr( $pid ); ?>" data-nonce="<?php echo esc_attr( wp_create_nonce( 'phsl_lookup_' . $pid ) ); ?>"
+				data-key="<?php echo esc_attr( $s['smart_key'] ); ?>">Smart Suburb lookup</button>
+			<span class="description phsl-lookup-note"><?php echo $saved ? 'Runs the lookup again from scratch using the saved address (save the property first if you’ve just changed it). The result is saved straight away.' : 'Save the property first.'; ?></span>
+			<div class="phsl-lookup-result" style="margin-top:6px;"></div>
+		</div>
+		<script>
+		jQuery( function ( $ ) {
+			$( '.phsl-lookup-btn' ).off( 'click.phsl' ).on( 'click.phsl', function () {
+				var $btn = $( this ), $box = $btn.closest( '.phsl-lookup' ), $out = $box.find( '.phsl-lookup-result' );
+				$btn.prop( 'disabled', true );
+				$out.text( 'Looking up…' );
+				$.post( ajaxurl, { action: 'phsl_lookup_property', property_id: $btn.data( 'id' ), nonce: $btn.data( 'nonce' ) } )
+					.done( function ( res ) {
+						if ( ! res || ! res.success ) {
+							$out.text( res && res.data && res.data.message ? res.data.message : 'The lookup failed.' );
+							return;
+						}
+						var d = res.data;
+						$box.find( '.phsl-lookup-value' ).text( d.suburb || 'none' );
+						$box.find( '.phsl-lookup-src' ).remove();
+						$out.empty().append( $( '<span>' ).text( d.summary + ' ' ) ).append( $( '<a>', { href: d.log_url, target: '_blank', text: 'View log' } ) );
+						// Keep any field for the same meta key on this screen in step, so saving the
+						// property doesn't write the old value back.
+						var key = String( $btn.data( 'key' ) ), bare = key.replace( /^_/, '' );
+						$( 'input[name="' + key + '"], input[name="_' + bare + '"], input[name="' + bare + '"]' ).val( d.suburb );
+						$.each( d.extras || {}, function ( k, v ) {
+							var b = k.replace( /^_/, '' );
+							$( 'input[name="' + k + '"], input[name="_' + b + '"], input[name="' + b + '"]' ).val( v );
+						} );
+					} )
+					.fail( function ( xhr ) { $out.text( 'Request failed (HTTP ' + xhr.status + ').' ); } )
+					.always( function () { $btn.prop( 'disabled', false ); } );
+			} );
+		} );
+		</script>
+		<?php
+	}
+
+	/** Run the whole lookup again from scratch for one property and save the result. */
+	public function ajax_lookup_property() {
+		$pid = absint( $_POST['property_id'] ?? 0 );
+		check_ajax_referer( 'phsl_lookup_' . $pid, 'nonce' );
+		if ( 'property' !== get_post_type( $pid ) || ! current_user_can( 'edit_post', $pid ) ) {
+			wp_send_json_error( array( 'message' => 'Permission denied.' ), 403 );
+		}
+		if ( function_exists( 'set_time_limit' ) ) {
+			@set_time_limit( 150 ); // phpcs:ignore
+		}
+		$s = self::settings();
+		if ( ! $this->acquire_lock() ) {
+			wp_send_json_error( array( 'message' => 'Smart Location is busy (an import or a run is in progress). Please try again in a minute.' ) );
+		}
+		try {
+			// From scratch: forget the previous result for this property.
+			delete_post_meta( $pid, $s['smart_key'] );
+			foreach ( self::extra_fields() as $key ) {
+				delete_post_meta( $pid, $key );
+			}
+			$this->clear_state( $pid );
+			$this->vocab = null;
+			$this->log( 'info', 'Smart Suburb lookup run from the property screen by ' . wp_get_current_user()->user_login, $pid );
+			$r = $this->process_property( $pid, false, true );
+		} finally {
+			$this->release_lock();
+		}
+
+		$extras = array();
+		foreach ( self::extra_fields() as $f => $key ) {
+			$extras[ $key ] = implode( ', ', self::meta_values( $pid, $key ) );
+		}
+		$suburb = implode( ', ', self::meta_values( $pid, $s['smart_key'] ) );
+		if ( ! empty( $r['halt'] ) || 'retry' === $r['status'] || 'error' === $r['status'] ) {
+			$summary = 'Could not complete the lookup: ' . $r['message'];
+		} elseif ( '' === $suburb ) {
+			$summary = 'No suburb found. ' . implode( '; ', $r['notes'] );
+		} else {
+			$summary = sprintf( 'Found from %s. Compared with the manual suburb: %s.', self::source_label( $r['src'], $r['pl'] ), $r['comparison'] );
+		}
+		wp_send_json_success(
+			array(
+				'suburb'  => $suburb,
+				'extras'  => $extras,
+				'summary' => trim( $summary ),
+				'log_url' => self::page_url( 'log', array( 'property' => $pid ) ),
+			)
+		);
+	}
 
 	public function ajax_step() {
 		$this->check_ajax();

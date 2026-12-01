@@ -1,4 +1,4 @@
-=== Property Hive Smart Location 1.9 ===
+=== Property Hive Smart Location 2.0 ===
 
 Fills a "smart suburb" field (meta key _smart_suburb by default) for each property, compares it with
 the manually entered suburb (_suburb by default), and can organise Location terms into a hierarchy.
@@ -29,6 +29,16 @@ Fields are only ever filled when EMPTY, so a smart suburb edited by hand is neve
 To redo one, clear the field and click Retry. A smart suburb typed in by hand (or changed after
 Smart Location saved it) is shown with the source "Entered by hand". Optional neighbourhood / quarter custom fields are
 filled from OSM in the same way.
+
+Property edit screen
+A "Smart Suburb lookup" button at the end of the Address section (via Property Hive's
+propertyhive_property_address_fields hook) runs the whole lookup again from scratch for that
+property: it clears the smart suburb (and enabled neighbourhood / quarter fields) and the tracking,
+runs the postcode list -> OSM -> Claude, and saves the result straight away (even in Suggest mode).
+The result, its source and the comparison with the manual suburb are shown under the button, with
+a link to the property's log. It uses the saved address - save the property first if you've just
+changed it. Any field for the same meta key on the screen is updated too, so saving the property
+afterwards doesn't write the old value back.
 
 Comparison (Overview tab, Results tab filter, CSV export)
   match          same, ignoring case/punctuation; with several values on either side, any one
