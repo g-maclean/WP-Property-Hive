@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Property Hive Smart Location
  * Description: Fills a "smart suburb" field for each property using OpenStreetMap, with Claude AI as a fallback, compares it with the manually entered suburb, and can organise Location terms into a sensible hierarchy.
- * Version: 1.8
+ * Version: 1.9
  * Author: Property Hive
  * Requires at least: 5.6
  * Requires PHP: 7.2
@@ -19,7 +19,7 @@ require_once __DIR__ . '/includes/class-phsl-postcodes.php';
 
 final class PH_Smart_Location {
 
-	const VERSION       = '1.8';
+	const VERSION       = '1.9';
 	const DB_VERSION    = '9';
 	const OPTION        = 'phsl_settings';
 	const PAGE_SLUG     = 'ph-smart-location';
@@ -37,8 +37,7 @@ final class PH_Smart_Location {
 	 * Tracking uses two small post meta keys:
 	 * _phsl_status: assigned | suggested | not_found | error | skipped | retry
 	 * _phsl:        flags: t (time), o (OSM: 1 suburb found / 0 none / x failed),
-	 *               a (Claude: used | unsure | error | nokey), src (postcode | postcode+osm |
-	 *               postcode+claude | postcode-top | osm:suburb | claude), pl (postcode list level
+	 *               a (Claude: used | unsure | error | nokey), src (postcode | osm:suburb | claude), pl (postcode list level
 	 *               matched: f full postcode / s sector / d district),
 	 *               cf (Claude confidence), n (retry count), sv (the value Smart Location saved –
 	 *               if the field now holds something else it was edited by hand),
@@ -791,9 +790,10 @@ final class PH_Smart_Location {
 				$r['context']['postcode'] = array( 'matched' => $lookup['key'], 'level' => $lookup['level'], 'suburbs' => $cands ) + ( empty( $lookup['override'] ) ? array() : array( 'your_edit' => true ) );
 			}
 		}
-		$single = 1 === count( $cands );
+		// Anything found in the postcode list is the answer: all its suburbs, most common first.
+		$single = (bool) $cands;
 		if ( $need_suburb && $single ) {
-			$r['suburb'] = (string) key( $cands );
+			$r['suburb'] = implode( ', ', array_map( 'strval', array_keys( $cands ) ) );
 			$r['src']    = 'postcode';
 			$r['pl']     = $pl;
 		}
@@ -811,7 +811,7 @@ final class PH_Smart_Location {
 					return $this->finish( $r, $dry_run );
 				}
 				$r['o'] = in_array( $code, array( 'no_location', 'not_found' ), true ) ? 0 : 'x';
-				if ( 'x' === $r['o'] && ! $cands && ! $single && ( ! $need_suburb || ! self::claude_enabled() ) ) {
+				if ( 'x' === $r['o'] && ! $single && ( ! $need_suburb || ! self::claude_enabled() ) ) {
 					$r['status'] = 'retry';
 					return $this->finish( $r, $dry_run );
 				}
@@ -836,46 +836,19 @@ final class PH_Smart_Location {
 			}
 		}
 
+		/* Postcode not in the list: OSM, then Claude */
 		if ( $need_suburb && ! $single ) {
-			if ( $cands ) {
-				/* Several suburbs for this postcode: OSM picks, then Claude, else the most common */
-				foreach ( array_keys( $cands ) as $name ) {
-					if ( '' !== $osm_suburb && self::normalise( $name ) === self::normalise( $osm_suburb ) ) {
-						$r['suburb'] = $name;
-						$r['src']    = 'postcode+osm';
-						break;
-					}
-				}
-				if ( '' === $r['suburb'] ) {
-					$c = $this->ask_claude( $r, $pid, $postcode, $osm, $cands );
-					if ( ! empty( $r['halt'] ) ) {
-						return $this->finish( $r, $dry_run );
-					}
-					if ( '' !== $c ) {
-						$r['suburb'] = $c;
-						$r['src']    = 'postcode+claude';
-					}
-				}
-				if ( '' === $r['suburb'] ) {
-					$r['suburb']  = (string) key( $cands );
-					$r['src']     = 'postcode-top';
-					$r['notes'][] = 'most common suburb for ' . $lookup['key'] . ' (' . PHSL_Postcodes::format( $cands ) . ')';
-				}
-				$r['pl'] = $pl;
+			if ( '' !== $osm_suburb ) {
+				$r['suburb'] = $osm_suburb;
+				$r['src']    = 'osm:suburb';
 			} else {
-				/* Postcode not in the list: OSM, then Claude */
-				if ( '' !== $osm_suburb ) {
-					$r['suburb'] = $osm_suburb;
-					$r['src']    = 'osm:suburb';
-				} else {
-					$c = $this->ask_claude( $r, $pid, $postcode, $osm, array() );
-					if ( ! empty( $r['halt'] ) ) {
-						return $this->finish( $r, $dry_run );
-					}
-					if ( '' !== $c ) {
-						$r['suburb'] = $c;
-						$r['src']    = 'claude';
-					}
+				$c = $this->ask_claude( $r, $pid, $postcode, $osm );
+				if ( ! empty( $r['halt'] ) ) {
+					return $this->finish( $r, $dry_run );
+				}
+				if ( '' !== $c ) {
+					$r['suburb'] = $c;
+					$r['src']    = 'claude';
 				}
 			}
 		}
@@ -905,11 +878,11 @@ final class PH_Smart_Location {
 	}
 
 	/**
-	 * Ask Claude for the suburb (optionally choosing between $cands) and record the outcome on $r.
+	 * Ask Claude for the suburb(s) and record the outcome on $r.
 	 *
 	 * @return string The suburb to use, or '' (sets $r['halt'] if the API key is rejected).
 	 */
-	private function ask_claude( &$r, $pid, $postcode, $osm, $cands ) {
+	private function ask_claude( &$r, $pid, $postcode, $osm ) {
 		$s = self::settings();
 		if ( ! $s['use_claude'] ) {
 			return '';
@@ -919,7 +892,7 @@ final class PH_Smart_Location {
 			$r['notes'][] = 'Claude skipped: no API key';
 			return '';
 		}
-		$c = $this->claude_lookup( $pid, $postcode, $osm, $cands );
+		$c = $this->claude_lookup( $pid, $postcode, $osm );
 		if ( is_wp_error( $c ) ) {
 			$r['a']       = 'error';
 			$r['notes'][] = 'Claude: ' . $c->get_error_message();
@@ -1129,7 +1102,7 @@ final class PH_Smart_Location {
 	 *
 	 * @return array|WP_Error array( suburb, confidence, reason, model, input_tokens, output_tokens )
 	 */
-	private function claude_lookup( $pid, $postcode, $osm, $cands = array() ) {
+	private function claude_lookup( $pid, $postcode, $osm ) {
 		$s = self::settings();
 
 		$lines = array( 'Address: ' . $this->address_query( $pid ) );
@@ -1152,14 +1125,10 @@ final class PH_Smart_Location {
 			}
 		}
 		$lines[] = 'OpenStreetMap areas at this location: ' . ( $areas ? implode( ', ', $areas ) : 'none' );
-		$tasks = array();
-		if ( $cands ) {
-			$tasks[] = "The agency's other properties at this postcode use these suburbs (number of properties): " . PHSL_Postcodes::format( $cands ) . ". Which of them describe this property? A property is often fairly described by more than one name – for example a local area and the better-known suburb it sits within, or two suburbs when it is on or near the boundary – so list EVERY one of these names that genuinely applies, most fitting first, rather than picking only one. Use the names exactly as given. Return an empty list if you can't tell. OpenStreetMap data may be missing or wrong; use your own knowledge of the area.";
-		} else {
-			$tasks[] = 'Identify the suburb names for this address: the locally recognised district or area names an estate agent would use (for example "Edgbaston" or "Kings Norton"). A property is often fairly described by more than one name – for example a local area and the better-known suburb it sits within (such as "Jewellery Quarter" and "Birmingham City Centre"), or two suburbs when it is on or near the boundary – so list EVERY name that genuinely applies, most fitting first, up to 3, rather than only one. Do not give the city, county, a building, a road or a housing development name. OpenStreetMap data may be missing or wrong; use your own knowledge of the area. If you are not reasonably sure, return an empty list.';
-		}
+		$tasks   = array();
+		$tasks[] = 'Identify the suburb names for this address: the locally recognised district or area names an estate agent would use (for example "Edgbaston" or "Kings Norton"). A property is often fairly described by more than one name – for example a local area and the better-known suburb it sits within (such as "Jewellery Quarter" and "Birmingham City Centre"), or two suburbs when it is on or near the boundary – so list EVERY name that genuinely applies, most fitting first, up to 3, rather than only one. Do not give the city, county, a building, a road or a housing development name. OpenStreetMap data may be missing or wrong; use your own knowledge of the area. If you are not reasonably sure, return an empty list.';
 		$properties = array(
-			'suburbs'    => array( 'type' => 'array', 'items' => $cands ? array( 'type' => 'string', 'enum' => array_map( 'strval', array_keys( $cands ) ) ) : array( 'type' => 'string' ) ),
+			'suburbs'    => array( 'type' => 'array', 'items' => array( 'type' => 'string' ) ),
 			'confidence' => array( 'type' => 'string', 'enum' => array( 'high', 'medium', 'low' ) ),
 			'reason'     => array( 'type' => 'string' ),
 		);
@@ -1210,12 +1179,12 @@ final class PH_Smart_Location {
 		if ( ! is_array( $data ) ) {
 			return new WP_Error( 'claude_bad_output', 'unexpected answer (stop reason: ' . ( $response['stop_reason'] ?? '?' ) . ')' );
 		}
-		// Clean the list: trim, drop empties/duplicates and anything not offered, keep at most 3.
+		// Clean the list: trim, drop empties/duplicates, keep at most 3.
 		$suburbs = array();
 		foreach ( (array) ( $data['suburbs'] ?? array() ) as $one ) {
 			$one = trim( (string) $one );
 			$key = self::normalise( $one );
-			if ( '' === $key || isset( $suburbs[ $key ] ) || ( $cands && ! isset( $cands[ $one ] ) ) ) {
+			if ( '' === $key || isset( $suburbs[ $key ] ) ) {
 				continue;
 			}
 			$suburbs[ $key ] = $one;
@@ -1956,7 +1925,7 @@ final class PH_Smart_Location {
 					<th scope="row">Postcode lookup</th>
 					<td>
 						<label class="phsl-block"><input type="checkbox" name="postcode_enabled" value="1" <?php checked( $s['postcode_enabled'] ); ?>> Check the postcode list first (see the Postcodes tab)</label>
-						<p class="description">Generated by postcode district (“B13”) from the manual suburbs; your own entries can be a district, a sector (“B13 3”) or a full postcode, and the most specific entry available is used. One suburb: used straight away. Several: OpenStreetMap picks, then Claude, otherwise the most common. None: OpenStreetMap, then Claude.</p>
+						<p class="description">Generated by postcode district (“B13”) from the manual suburbs; your own entries can be a district, a sector (“B13 3”) or a full postcode, and the most specific entry available is used. If an entry is found, <strong>all</strong> its suburbs are assigned (comma-separated, most common first) and nothing else is looked up. No entry: OpenStreetMap, then Claude.</p>
 					</td>
 				</tr>
 			</table>

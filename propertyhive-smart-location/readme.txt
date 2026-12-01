@@ -1,4 +1,4 @@
-=== Property Hive Smart Location 1.8 ===
+=== Property Hive Smart Location 1.9 ===
 
 Fills a "smart suburb" field (meta key _smart_suburb by default) for each property, compares it with
 the manually entered suburb (_suburb by default), and can organise Location terms into a hierarchy.
@@ -12,9 +12,8 @@ How the smart suburb is found
    Your entries are kept separately, survive a rebuild, and beat a generated entry for the same
    district. For each property the MOST SPECIFIC entry available is used: full postcode, then
    sector, then district.
-   - one suburb: used, no other lookups
-   - several: OpenStreetMap's suburb picks one of them; otherwise Claude chooses (restricted to
-     those names); otherwise the most common is used (marked as such)
+   If an entry is found, ALL its suburbs are assigned (comma-separated, most common first) and
+   nothing else is looked up - no OpenStreetMap, no Claude.
    When an existing property is checked, its own manual suburb is left out of the counts so it
    isn't matched against itself - the comparison stays an honest test.
 2. Postcode not in the list: OpenStreetMap reverse lookup (coordinates; address search if none),
@@ -45,7 +44,7 @@ In Suggest mode the pending suggestion is compared (marked "suggested" in the ex
 
 CSV export columns: Property ID, Property, Postcode, Manual suburb, Smart suburb, Comparison,
 Smart suburb status (saved/suggested), Smart suburb source (postcode list - full postcode / sector /
-district - + OSM / + Claude / most common, OpenStreetMap, Claude), Claude confidence, Lookup status, the postcode
+district -, OpenStreetMap, Claude), Claude confidence, Lookup status, the postcode
 list's suburbs for that postcode (excluding the property itself),
 plus any enabled neighbourhood/quarter fields. "Export all" or one comparison value at a time.
 
