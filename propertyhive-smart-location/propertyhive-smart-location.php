@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Property Hive Smart Location
  * Description: Fills a "smart suburb" field for each property using OpenStreetMap, with Claude AI as a fallback, compares it with the manually entered suburb, and can organise Location terms into a sensible hierarchy.
- * Version: 2.0.1
+ * Version: 2.0.2
  * Author: Property Hive
  * Requires at least: 5.6
  * Requires PHP: 7.2
@@ -19,7 +19,7 @@ require_once __DIR__ . '/includes/class-phsl-postcodes.php';
 
 final class PH_Smart_Location {
 
-	const VERSION       = '2.0.1';
+	const VERSION       = '2.0.2';
 	const DB_VERSION    = '9';
 	const OPTION        = 'phsl_settings';
 	const PAGE_SLUG     = 'ph-smart-location';
@@ -1320,6 +1320,15 @@ final class PH_Smart_Location {
 		$s     = self::settings();
 		$pid   = (int) $post->ID;
 		$saved = 'auto-draft' !== $post->post_status;
+		// Let the manual and smart suburb fields run to the end of the Address box
+		// (Property Hive limits ".short" inputs to 50% / 250px).
+		$wide = array();
+		foreach ( array_unique( array( $s['manual_key'], $s['smart_key'] ) ) as $key ) {
+			$k      = preg_replace( '/[^A-Za-z0-9_\-]/', '', $key );
+			$wide[] = '.propertyhive_meta_box p.' . $k . '_field input.short';
+			$wide[] = '.propertyhive_meta_box input#' . $k;
+		}
+		echo '<style>' . implode( ',', $wide ) . '{width:100%;max-width:none;box-sizing:border-box;}</style>'; // phpcs:ignore -- built from sanitised meta keys
 		?>
 		<div class="phsl-lookup" style="clear:both; margin:12px 0 4px; padding-top:12px; border-top:1px solid #dcdcde;">
 			<button type="button" class="button phsl-lookup-btn" <?php disabled( ! $saved ); ?>
